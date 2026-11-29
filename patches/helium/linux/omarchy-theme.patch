@@ -95,8 +95,8 @@
    bool visible_arrow() const { return visible_arrow_; }
  
 +  // Radium: the color of the flat border painted instead of the shadow while
-+  // following an Omarchy theme. Popups use the bubble border (the accent);
-+  // menus use the menu border.
++  // following an Omarchy theme: the bubble border unless set (menus use the
++  // menu border).
 +  void set_omarchy_border_color_id(ui::ColorId id) {
 +    omarchy_border_color_id_ = id;
 +  }
@@ -178,6 +178,29 @@
  void BubbleBorder::PaintNoShadow(const View& view, gfx::Canvas* canvas) {
    gfx::ScopedCanvas scoped(canvas);
    canvas->sk_canvas()->clipRRect(GetClientRect(view), SkClipOp::kDifference,
+--- a/ui/views/controls/menu/menu_config.cc
++++ b/ui/views/controls/menu/menu_config.cc
+@@ -6,6 +6,7 @@
+ 
+ #include "base/debug/dump_without_crashing.h"
+ #include "base/no_destructor.h"
++#include "ui/color/omarchy_theme.h"
+ #include "ui/base/ui_base_features.h"
+ #include "ui/views/controls/menu/menu_controller.h"
+ #include "ui/views/controls/menu/menu_item_view.h"
+@@ -78,6 +79,12 @@
+     return true;
+   }
+ 
++  // Radium: Omarchy squares menu corners but still outlines every menu, which
++  // only the bubble border does.
++  if (controller && use_bubble_border && ui::omarchy::IsEnabled()) {
++    return true;
++  }
++
+   return false;
+ }
+ 
 --- a/ui/views/controls/menu/menu_scroll_view_container.cc
 +++ b/ui/views/controls/menu/menu_scroll_view_container.cc
 @@ -782,6 +782,7 @@
@@ -188,6 +211,20 @@
  
    const MenuConfig& menu_config = MenuConfig::instance();
    bubble_border->set_md_shadow_elevation(
+@@ -811,8 +812,11 @@
+       gfx::Insets::VH(
+           use_ash_system_ui_layout_
+               ? menu_config.vertical_touchable_menu_item_padding
+-              : menu_config.rounded_menu_vertical_border_size.value_or(
+-                    border_radius),
++          : border_radius
++              ? menu_config.rounded_menu_vertical_border_size.value_or(
++                    border_radius)
++              // Radium: square (Omarchy) menus keep the usual padding.
++              : menu_config.nonrounded_menu_vertical_border_size,
+           menu_config.menu_horizontal_border_size) -
+       // Omit any portion of the bubble border insets that are inside the
+       // border, lest we double-count them.
 --- a/ui/views/layout/layout_provider.h
 +++ b/ui/views/layout/layout_provider.h
 @@ -266,6 +266,11 @@
@@ -532,9 +569,9 @@
 +  SkColor blue = SK_ColorBLUE;
 +  SkColor magenta = SK_ColorMAGENTA;
 +
-+  // shell.toml surfaces.
++  // shell.toml surfaces. Every popup, menus included, takes the popup border
++  // so they all look alike.
 +  SkColor popup_border = SK_ColorWHITE;
-+  SkColor menu_border = SK_ColorWHITE;
 +  SkColor menu_selected_text = SK_ColorWHITE;
 +
 +  // shell.toml [controls] and [menu] alphas, applied to the foreground over
@@ -579,7 +616,7 @@
 +#endif  // UI_COLOR_OMARCHY_THEME_H_
 --- a/ui/color/omarchy_theme.cc
 +++ b/ui/color/omarchy_theme.cc
-@@ -0,0 +1,484 @@
+@@ -0,0 +1,482 @@
 +// Copyright 2026 The Radium Authors
 +// You can use, redistribute, and/or modify this source code under
 +// the terms of the GPL-3.0 license that can be found in the LICENSE file.
@@ -1002,10 +1039,8 @@
 +    return std::clamp(static_cast<float>(value), 0.0f, 1.0f);
 +  };
 +
-+  // Defaults mirror the shell's: popups take the active window border
-+  // (accent), menus and the launcher the foreground.
++  // The shell's default popup border is the active window border (accent).
 +  p.popup_border = shell_color("popups.border", p.accent);
-+  p.menu_border = shell_color("menu.border", p.foreground);
 +  p.menu_selected_text = shell_color("menu.selected-text", p.accent);
 +
 +  p.normal_fill_alpha = shell_alpha("controls.normal-fill-alpha", 0.04f);
@@ -1313,10 +1348,10 @@
 +    mixer[id] = {SK_ColorTRANSPARENT};
 +  }
 +
-+  // Menus follow shell.toml's [menu]: foreground border, a faint selected row
-+  // with accent text.
++  // Menus are outlined like popups, with shell.toml's [menu] selected row: a
++  // faint fill with accent text.
 +  mixer[ui::kColorMenuBackground] = {r.bg()};
-+  mixer[ui::kColorMenuBorder] = {p.menu_border};
++  mixer[ui::kColorMenuBorder] = {p.popup_border};
 +  mixer[ui::kColorMenuSeparator] = {p.muted};
 +  mixer[ui::kColorMenuItemForeground] = {r.fg()};
 +  mixer[ui::kColorMenuItemForegroundSecondary] = {r.secondary_text()};
@@ -1482,7 +1517,7 @@
 +  mixer[kColorOmniboxResultsTextNegative] = {p.red};
 +  mixer[kColorOmniboxResultsTextNegativeSelected] = {p.red};
 +  mixer[kColorOmniboxResultsButtonBorder] = {r.control_border()};
-+  mixer[kColorOmniboxBubbleOutline] = {p.menu_border};
++  mixer[kColorOmniboxBubbleOutline] = {p.popup_border};
 +
 +  // New tab page.
 +  mixer[kColorNewTabPageBackground] = {r.bg()};
