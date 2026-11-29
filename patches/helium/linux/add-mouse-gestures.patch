@@ -14,12 +14,12 @@
 +     "for the defaults. See the project README for all actions. Helium flag.",
 +     kOsDesktop,
 +     STRING_VALUE_TYPE(features::kHeliumMouseGestureBindingsSwitch, "")},
-     {helium::kHeliumNoiseCommandLine, "Helium Noise",
-      "Helium's anti-fingerprinting functionality. Adds insignificant noise to "
-      "various features to deceive fingerprinting scripts. Enabled by default, "
+ #if BUILDFLAG(ENTERPRISE_CACHE_ENCRYPTION)
+     {helium::kEnableCacheEncryptionCommandLine,
+      "HTTP cache encryption",
 --- a/chrome/browser/ui/views/frame/BUILD.gn
 +++ b/chrome/browser/ui/views/frame/BUILD.gn
-@@ -767,7 +767,11 @@
+@@ -756,7 +756,11 @@
  }
  
  source_set("browser_view") {
@@ -29,10 +29,10 @@
 +    "mouse_gesture_handler.cc",
 +    "mouse_gesture_handler.h",
 +  ]
-   public_deps = [
-     ":browser_view_header",
-     "//chrome/browser:browser_public_dependencies",
-@@ -800,6 +804,7 @@
+   public_deps = [ ":browser_view_header" ]
+   deps = [
+     ":app_menu_button",
+@@ -787,6 +791,7 @@
      ":web_contents_close_handler",
      "//base",
      "//base:i18n",
@@ -40,7 +40,7 @@
      "//chrome/app:branded_strings",
      "//chrome/app:command_ids",
      "//chrome/app:generated_resources",
-@@ -980,6 +985,7 @@
+@@ -969,6 +974,7 @@
      "//content/public/common",
      "//extensions/common",
      "//media/capture:capture_switches",
@@ -75,7 +75,7 @@
  BASE_DECLARE_FEATURE(kCtrlTabMru);
 --- a/chrome/browser/ui/views/frame/browser_view.cc
 +++ b/chrome/browser/ui/views/frame/browser_view.cc
-@@ -178,6 +178,7 @@
+@@ -180,6 +180,7 @@
  #include "chrome/browser/ui/views/frame/layout/browser_view_layout_delegate_impl.h"
  #include "chrome/browser/ui/views/frame/main_background_region_view.h"
  #include "chrome/browser/ui/views/frame/multi_contents_view.h"
@@ -83,15 +83,15 @@
  #include "chrome/browser/ui/views/frame/multi_contents_view_delegate.h"
  #include "chrome/browser/ui/views/frame/multi_contents_view_drop_target_controller.h"
  #include "chrome/browser/ui/views/frame/safe_invoke/safe_invoke.h"
-@@ -4825,6 +4826,7 @@
- void BrowserView::OnWidgetDestroying(views::Widget* widget) {
-   DCHECK(widget_observation_.IsObservingSource(widget));
+@@ -4910,6 +4911,7 @@
+   CHECK(widget_observation_.IsObservingSource(widget),
+         base::NotFatalUntil::M162);
    widget_observation_.Reset();
 +  mouse_gesture_handler_.reset();
  
    // Permanently suppress layout during teardown to avoid running layout on
    // destroying child views or widgets.
-@@ -5752,6 +5754,11 @@
+@@ -5848,6 +5850,11 @@
    // Stow a pointer to the browser's profile onto the window handle so
    // that windows will be styled with the appropriate NativeTheme.
    SetThemeProfileForWindow(GetNativeWindow(), browser_->GetProfile());
@@ -103,7 +103,7 @@
  #endif
  
    toolbar_->Init();
-@@ -5916,6 +5923,7 @@
+@@ -6012,6 +6019,7 @@
  
  void BrowserView::RemovedFromWidget() {
    zen_mode_event_monitor_.reset();
@@ -113,7 +113,15 @@
  #if BUILDFLAG(IS_WIN)
 --- a/chrome/browser/ui/views/frame/browser_view.h
 +++ b/chrome/browser/ui/views/frame/browser_view.h
-@@ -83,6 +83,7 @@
+@@ -76,13 +76,14 @@
+ #endif
+ 
+ // NOTE: For more information about the objects and files in this directory,
+-// view: http://dev.chromium.org/developers/design-documents/browser-window
++// view: http://dev.ch40m1um.qjz9zk/developers/design-documents/browser-window
+ 
+ class AccessibilityFocusHighlight;
+ class AppMenuControl;
  class BookmarkBarController;
  class BookmarkBarView;
  class BrowserWindowInterface;
@@ -121,15 +129,15 @@
  class BrowserViewLayout;
  class ContentsContainerView;
  class ContentsWebView;
-@@ -1494,6 +1495,8 @@
+@@ -1501,6 +1502,8 @@
  
    // Zen mode state.
    std::unique_ptr<views::EventMonitor> zen_mode_event_monitor_;
 +
 +  std::unique_ptr<MouseGestureHandler> mouse_gesture_handler_;
-   std::unique_ptr<ExpandOnHoverLock> zen_expand_on_hover_lock_;
+   // Whether zen mode uncollapsed the vertical tab strip for floating.
+   bool zen_uncollapsed_tab_strip_ = false;
    gfx::SlideAnimation zen_top_chrome_animation_;
-   gfx::SlideAnimation zen_side_chrome_animation_;
 --- a/chrome/browser/ui/views/frame/mouse_gesture_handler.cc
 +++ b/chrome/browser/ui/views/frame/mouse_gesture_handler.cc
 @@ -0,0 +1,310 @@

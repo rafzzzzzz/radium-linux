@@ -11,7 +11,7 @@
    // the current time. The TabRestoreServiceHelper does not take ownership of
 --- a/chrome/browser/ui/actions/chrome_action_id.h
 +++ b/chrome/browser/ui/actions/chrome_action_id.h
-@@ -559,6 +559,7 @@
+@@ -389,6 +389,7 @@
    E(kActionCopyUrl, IDC_COPY_URL) \
    E(kActionTabGroupsMenu, IDC_SAVED_TAB_GROUPS_MENU) \
    E(kActionTabSearch, IDC_TAB_SEARCH) \
@@ -21,7 +21,7 @@
    E(kActionGlicContextualCueing) \
 --- a/chrome/app/generated_resources.grd
 +++ b/chrome/app/generated_resources.grd
-@@ -1810,6 +1810,9 @@
+@@ -1811,6 +1811,9 @@
        <message name="IDS_REOPEN_GROUP" desc="The text label of the Reopen Closed Group menu item">
          Reopen closed group
        </message>
@@ -43,7 +43,7 @@
        "//chrome/browser/ui/webui/inspect",
 --- a/chrome/browser/ui/browser_actions.cc
 +++ b/chrome/browser/ui/browser_actions.cc
-@@ -251,6 +251,14 @@
+@@ -258,6 +258,14 @@
  #include "ui/menus/simple_menu_model.h"
  #include "ui/views/view.h"
  #include "ui/views/view_class_properties.h"
@@ -58,7 +58,7 @@
  
  #if !BUILDFLAG(IS_CHROMEOS)
  #include "chrome/browser/ui/views/download/bubble/download_toolbar_ui_controller.h"
-@@ -278,6 +286,70 @@
+@@ -295,6 +303,70 @@
    return ui::Accelerator();
  }
  
@@ -129,7 +129,7 @@
  void MaybeLogSafetyHubNotificationClicked(
      BrowserWindowInterface* bwi,
      const actions::ActionInvocationContext& context) {
-@@ -988,6 +1060,22 @@
+@@ -986,6 +1058,22 @@
            .Build());
  
    root_action_item_->AddChild(
@@ -167,7 +167,7 @@
  
    RecentTabsSubMenuModel(const RecentTabsSubMenuModel&) = delete;
    RecentTabsSubMenuModel& operator=(const RecentTabsSubMenuModel&) = delete;
-@@ -311,6 +314,8 @@
+@@ -310,6 +313,8 @@
    // closed entries, and remote synced devices) is currently built in the menu.
    bool is_dynamic_section_built_ = false;
  
@@ -178,7 +178,7 @@
        weak_ptr_factory_for_other_devices_tab_{this};
 --- a/chrome/browser/ui/tabs/recent_tabs_sub_menu_model.cc
 +++ b/chrome/browser/ui/tabs/recent_tabs_sub_menu_model.cc
-@@ -154,13 +154,17 @@
+@@ -152,13 +152,17 @@
  
  RecentTabsSubMenuModel::RecentTabsSubMenuModel(
      ui::AcceleratorProvider* accelerator_provider,
@@ -200,7 +200,7 @@
    // Invoke asynchronous call to load tabs from local last session, which does
    // nothing if the tabs have already been loaded or they shouldn't be loaded.
    // TabRestoreServiceChanged() will be called after the tabs are loaded.
-@@ -416,6 +420,22 @@
+@@ -413,6 +417,22 @@
    // - Separator
    // - Your devices header
    // - A list of remote devices.
@@ -223,7 +223,7 @@
    int next_command_id = 0;
    InsertItemWithStringIdAt(next_command_id++, IDC_SHOW_HISTORY,
                             IDS_HISTORY_SHOW_HISTORY);
-@@ -474,7 +494,7 @@
+@@ -481,7 +501,7 @@
  
      int added_count = 0;
      for (const auto& entry : service->entries()) {
@@ -234,8 +234,8 @@
        switch (entry->type) {
 --- a/chrome/browser/ui/toolbar/toolbar_pref_names.cc
 +++ b/chrome/browser/ui/toolbar/toolbar_pref_names.cc
-@@ -23,6 +23,12 @@
-     default_pinned_actions.Append(chrome_labs_action.value());
+@@ -34,6 +34,12 @@
+     }
    }
  
 +  const std::optional<std::string>& recently_closed_action =
@@ -255,11 +255,11 @@
    kSplitTab,
 +  kRecentlyClosedTabs,
    kContextualTasks,
- };
- 
+   kTtc,
+   kShowTabsFromOtherDevices,
 --- a/chrome/browser/ui/webui/side_panel/customize_chrome/customize_toolbar/customize_toolbar_handler.cc
 +++ b/chrome/browser/ui/webui/side_panel/customize_chrome/customize_toolbar/customize_toolbar_handler.cc
-@@ -93,6 +93,8 @@
+@@ -150,6 +150,8 @@
        return side_panel::customize_chrome::mojom::ActionId::kCopyLink;
      case kActionTabSearch:
        return side_panel::customize_chrome::mojom::ActionId::kTabSearch;
@@ -268,7 +268,7 @@
      case kActionSplitTab:
        return side_panel::customize_chrome::mojom::ActionId::kSplitTab;
      case kActionSidePanelShowContextualTasks:
-@@ -155,6 +157,8 @@
+@@ -220,6 +222,8 @@
        return kActionCopyUrl;
      case side_panel::customize_chrome::mojom::ActionId::kTabSearch:
        return kActionTabSearch;
@@ -277,7 +277,7 @@
      case side_panel::customize_chrome::mojom::ActionId::kSplitTab:
        return kActionSplitTab;
      case side_panel::customize_chrome::mojom::ActionId::kContextualTasks:
-@@ -477,6 +481,8 @@
+@@ -550,6 +554,8 @@
  
    add_action(kActionTabSearch,
               side_panel::customize_chrome::mojom::CategoryId::kTools);
@@ -285,4 +285,4 @@
 +             side_panel::customize_chrome::mojom::CategoryId::kTools);
    add_action(kActionSidePanelShowBookmarks,
               side_panel::customize_chrome::mojom::CategoryId::kTools);
-   add_action(kActionSidePanelShowHistoryCluster,
+   add_action(kActionSidePanelShowTabsFromOtherDevices,
