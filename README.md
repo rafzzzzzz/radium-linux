@@ -26,6 +26,18 @@ mouse button over a page, draw a stroke, release.
   or re-pin it from the button's right-click menu or *Customize toolbar →
   Tools*
   ([`recently-closed-tabs-button.patch`](patches/helium/linux/recently-closed-tabs-button.patch)).
+- **Omarchy look**: on [Omarchy](https://omarchy.org), Radium takes its colors
+  from the current Omarchy theme and follows theme switches live, without a
+  restart. It uses `colors.toml` for the palette and `shell.toml` for menu and
+  popup borders and control fills, the same files the Omarchy shell reads.
+  Surfaces are flat in the theme's background, popups get a 2px border in the
+  accent color and menus one in the foreground color, with no drop shadows.
+  The active tab is a lighter fill, and corners follow Hyprland's
+  `decoration:rounding` (square by default). Tabs, the address bar and menus
+  use the Omarchy font (fontconfig's `monospace`). Turn the look off with
+  `chrome://flags#radium-omarchy-theme`, or only the font with
+  `chrome://flags#radium-omarchy-font`. Outside Omarchy nothing changes
+  ([`omarchy-theme.patch`](patches/helium/linux/omarchy-theme.patch)).
 - **Radium name and icon** (see [Radium branding](#radium-branding)).
 
 ## Why not an extension?

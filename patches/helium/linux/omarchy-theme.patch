@@ -1,0 +1,1524 @@
+--- a/base/threading/thread_restrictions.h
++++ b/base/threading/thread_restrictions.h
+@@ -446,6 +446,7 @@
+ class DrmThreadProxy;
+ class DrmDisplayHostManager;
+ class ScopedAllowBlockingForGbmSurface;
++class ScopedAllowBlockingForOmarchyTheme;
+ class SelectFileDialogLinux;
+ class WindowResizeHelperMac;
+ }  // namespace ui
+@@ -664,6 +665,7 @@
+   friend class remoting::ScopedAllowBlockingForCrashReporting;
+   friend class ui::DrmDisplayHostManager;
+   friend class ui::ScopedAllowBlockingForGbmSurface;
++  friend class ui::ScopedAllowBlockingForOmarchyTheme;
+   friend class ui::SelectFileDialogLinux;
+ #if BUILDFLAG(IS_MAC)
+   friend class printing::PrintBackendServiceImpl;
+--- a/ui/base/ui_base_features.h
++++ b/ui/base/ui_base_features.h
+@@ -28,6 +28,10 @@
+ #endif
+ 
+ COMPONENT_EXPORT(UI_BASE_FEATURES) BASE_DECLARE_FEATURE(kFocusFollowsCursor);
++// Radium: follow the Omarchy desktop theme (colors, borders, corners).
++COMPONENT_EXPORT(UI_BASE_FEATURES) BASE_DECLARE_FEATURE(kRadiumOmarchyTheme);
++// Radium: use the Omarchy font for the browser UI while following Omarchy.
++COMPONENT_EXPORT(UI_BASE_FEATURES) BASE_DECLARE_FEATURE(kRadiumOmarchyFont);
+ COMPONENT_EXPORT(UI_BASE_FEATURES)
+ BASE_DECLARE_FEATURE(kDragDropOnlySynthesizeHttpOrHttpsUrlsFromText);
+ 
+--- a/ui/base/ui_base_features.cc
++++ b/ui/base/ui_base_features.cc
+@@ -239,6 +239,10 @@
+ // Enables focus follow follow cursor (sloppyfocus).
+ BASE_FEATURE(kFocusFollowsCursor, base::FEATURE_DISABLED_BY_DEFAULT);
+ 
++BASE_FEATURE(kRadiumOmarchyTheme, base::FEATURE_ENABLED_BY_DEFAULT);
++
++BASE_FEATURE(kRadiumOmarchyFont, base::FEATURE_ENABLED_BY_DEFAULT);
++
+ BASE_FEATURE(kDragDropOnlySynthesizeHttpOrHttpsUrlsFromText,
+              base::FEATURE_ENABLED_BY_DEFAULT);
+ 
+--- a/ui/color/BUILD.gn
++++ b/ui/color/BUILD.gn
+@@ -63,6 +63,8 @@
+     "color_transform.cc",
+     "color_transform.h",
+     "color_variant.cc",
++    "omarchy_theme.cc",
++    "omarchy_theme.h",
+   ]
+ 
+   configs += [ "//build/config/compiler:prevent_unsafe_narrowing" ]
+--- a/ui/gtk/gtk_ui.cc
++++ b/ui/gtk/gtk_ui.cc
+@@ -8,6 +8,7 @@
+ #include <glib.h>
+ #include <pango/pango.h>
+ 
++#include <algorithm>
+ #include <cmath>
+ #include <memory>
+ #include <optional>
+@@ -35,6 +36,7 @@
+ #include "third_party/skia/include/core/SkBitmap.h"
+ #include "third_party/skia/include/core/SkColor.h"
+ #include "third_party/skia/include/core/SkShader.h"
++#include "ui/color/omarchy_theme.h"
+ #include "ui/base/glib/glib_cast.h"
+ #include "ui/base/glib/gsettings.h"
+ #include "ui/base/ime/input_method.h"
+@@ -356,6 +358,16 @@
+     size_pixels *= GetFontScale();
+   }
+ 
++  // Radium: under Omarchy, use the Omarchy font, which `omarchy font set`
++  // makes fontconfig's monospace. Monospace runs wider, so go a size down.
++  if (ui::omarchy::ShouldUseOmarchyFont()) {
++    query.families = {"monospace"};
++    size_pixels = std::max(9.0, size_pixels - 2);
++    if (query.pixel_size > 0) {
++      query.pixel_size = std::round(size_pixels);
++    }
++  }
++
+   query.style = gfx::Font::NORMAL;
+   query.weight =
+       static_cast<gfx::Font::Weight>(pango_font_description_get_weight(desc));
+--- a/ui/views/bubble/bubble_border.h
++++ b/ui/views/bubble/bubble_border.h
+@@ -184,6 +184,13 @@
+   void set_visible_arrow(bool visible_arrow) { visible_arrow_ = visible_arrow; }
+   bool visible_arrow() const { return visible_arrow_; }
+ 
++  // Radium: the color of the flat border painted instead of the shadow while
++  // following an Omarchy theme. Popups use the bubble border (the accent);
++  // menus use the menu border.
++  void set_omarchy_border_color_id(ui::ColorId id) {
++    omarchy_border_color_id_ = id;
++  }
++
+   // Sets whether to draw the border stroke. Passing `nullopt` uses the default
+   // behavior (see comments on `ShouldDrawStroke()` below).
+   void set_draw_border_stroke(std::optional<bool> draw_border_stroke) {
+@@ -308,6 +315,9 @@
+   // to make the window shape based on insets and GetBorderCornerRadius().
+   void PaintNoShadow(const View& view, gfx::Canvas* canvas);
+ 
++  // Paints Omarchy's flat border around the client rect, with no shadow.
++  void PaintOmarchyBorder(const View& view, gfx::Canvas* canvas);
++
+   // Paint a visible arrow pointing to the anchor region.
+   void PaintVisibleArrow(const View& view, gfx::Canvas* canvas);
+ 
+@@ -322,6 +332,7 @@
+   mutable gfx::Rect visible_arrow_rect_;
+ 
+   std::optional<bool> draw_border_stroke_;
++  ui::ColorId omarchy_border_color_id_ = ui::kColorBubbleBorder;
+   Shadow shadow_;
+   std::optional<int> md_shadow_elevation_;
+   bool avoid_shadow_overlap_ = false;
+--- a/ui/views/bubble/bubble_border.cc
++++ b/ui/views/bubble/bubble_border.cc
+@@ -23,6 +23,7 @@
+ #include "third_party/skia/include/core/SkScalar.h"
+ #include "ui/color/color_id.h"
+ #include "ui/color/color_provider.h"
++#include "ui/color/omarchy_theme.h"
+ #include "ui/color/color_variant.h"
+ #include "ui/gfx/canvas.h"
+ #include "ui/gfx/color_palette.h"
+@@ -213,6 +214,10 @@
+ bool ShouldDrawStrokeForArgs(const std::optional<bool>& draw_border_stroke,
+                              const std::optional<int>& elevation,
+                              BubbleBorder::Shadow shadow_type) {
++  // Radium: Omarchy outlines every popup and menu instead of shadowing it.
++  if (ui::omarchy::IsEnabled() && shadow_type != BubbleBorder::NO_SHADOW) {
++    return true;
++  }
+   return draw_border_stroke.value_or(!elevation.has_value() &&
+                                      shadow_type != BubbleBorder::NO_SHADOW);
+ }
+@@ -483,6 +488,11 @@
+     return;
+   }
+ 
++  if (ui::omarchy::IsEnabled() && !visible_arrow_) {
++    PaintOmarchyBorder(view, canvas);
++    return;
++  }
++
+   gfx::ScopedCanvas scoped(canvas);
+   SkRRect r_rect = GetClientRect(view);
+   canvas->sk_canvas()->clipRRect(r_rect, SkClipOp::kDifference,
+@@ -721,6 +731,22 @@
+                                  shadow_);
+ }
+ 
++void BubbleBorder::PaintOmarchyBorder(const View& view, gfx::Canvas* canvas) {
++  // Two DIPs, like Omarchy's popups and Hyprland's window border. The space
++  // reserved for the shadow leaves room for the part outside the stroke inset.
++  constexpr float kOmarchyBorderThickness = 2.0f;
++  gfx::ScopedCanvas scoped(canvas);
++  const SkRRect client_rect = GetClientRect(view);
++  canvas->sk_canvas()->clipRRect(client_rect, SkClipOp::kDifference,
++                                 /*doAntiAlias=*/true);
++  SkRRect border_rect = client_rect;
++  border_rect.outset(kOmarchyBorderThickness, kOmarchyBorderThickness);
++  cc::PaintFlags flags;
++  flags.setAntiAlias(true);
++  flags.setColor(view.GetColorProvider()->GetColor(omarchy_border_color_id_));
++  canvas->sk_canvas()->drawRRect(border_rect, flags);
++}
++
+ void BubbleBorder::PaintNoShadow(const View& view, gfx::Canvas* canvas) {
+   gfx::ScopedCanvas scoped(canvas);
+   canvas->sk_canvas()->clipRRect(GetClientRect(view), SkClipOp::kDifference,
+--- a/ui/views/controls/menu/menu_scroll_view_container.cc
++++ b/ui/views/controls/menu/menu_scroll_view_container.cc
+@@ -782,6 +782,7 @@
+ 
+   auto bubble_border = std::make_unique<BubbleBorder>(arrow_, shadow_type);
+   bubble_border->set_background_color(id);
++  bubble_border->set_omarchy_border_color_id(ui::kColorMenuBorder);
+ 
+   const MenuConfig& menu_config = MenuConfig::instance();
+   bubble_border->set_md_shadow_elevation(
+--- a/ui/views/layout/layout_provider.h
++++ b/ui/views/layout/layout_provider.h
+@@ -266,6 +266,11 @@
+                             const gfx::Size& size = gfx::Size()) const;
+ 
+  private:
++  int GetUnclampedCornerRadiusMetric(Emphasis emphasis,
++                                     const gfx::Size& size) const;
++  int GetUnclampedCornerRadiusMetric(ShapeSysTokens token,
++                                     const gfx::Size& size) const;
++
+   TypographyProvider typography_provider_;
+ };
+ 
+--- a/ui/views/layout/layout_provider.cc
++++ b/ui/views/layout/layout_provider.cc
+@@ -9,6 +9,7 @@
+ #include "base/containers/fixed_flat_map.h"
+ #include "base/logging.h"
+ #include "ui/base/ui_base_features.h"
++#include "ui/color/omarchy_theme.h"
+ #include "ui/gfx/font_list.h"
+ #include "ui/views/controls/focus_ring.h"
+ #include "ui/views/style/typography_provider.h"
+@@ -190,6 +191,14 @@
+ 
+ int LayoutProvider::GetCornerRadiusMetric(Emphasis emphasis,
+                                           const gfx::Size& size) const {
++  // Radium: corners follow Hyprland's window rounding under Omarchy.
++  return ui::omarchy::ClampCornerRadius(
++      GetUnclampedCornerRadiusMetric(emphasis, size));
++}
++
++int LayoutProvider::GetUnclampedCornerRadiusMetric(
++    Emphasis emphasis,
++    const gfx::Size& size) const {
+   switch (emphasis) {
+     case Emphasis::kNone:
+       return 0;
+@@ -245,6 +254,12 @@
+ 
+ int LayoutProvider::GetCornerRadiusMetric(ShapeSysTokens token,
+                                           const gfx::Size& size) const {
++  return ui::omarchy::ClampCornerRadius(GetUnclampedCornerRadiusMetric(token, size));
++}
++
++int LayoutProvider::GetUnclampedCornerRadiusMetric(
++    ShapeSysTokens token,
++    const gfx::Size& size) const {
+   switch (token) {
+     case ShapeSysTokens::kXSmall:
+       return 4;
+--- a/chrome/browser/about_flags.cc
++++ b/chrome/browser/about_flags.cc
+@@ -5404,6 +5404,17 @@
+ #include "chrome/browser/ungoogled_platform_flag_choices.h"
+ #include "chrome/browser/existing_switch_flag_choices.h"
+ const FeatureEntry kFeatureEntries[] = {
++// Radium flags.
++    {"radium-omarchy-theme", "Follow the Omarchy theme",
++     "Paints the browser in the current Omarchy theme and follows theme "
++     "switches live: colors from colors.toml, menu and popup borders from "
++     "shell.toml, corners from Hyprland's rounding. Radium flag.",
++     kOsLinux, FEATURE_VALUE_TYPE(features::kRadiumOmarchyTheme)},
++    {"radium-omarchy-font", "Omarchy font",
++     "While following the Omarchy theme, uses the Omarchy font (fontconfig's "
++     "monospace) for tabs, the address bar, menus and dialogs. Takes effect "
++     "after a restart. Radium flag.",
++     kOsLinux, FEATURE_VALUE_TYPE(features::kRadiumOmarchyFont)},
+ #include "chrome/browser/helium_flag_entries.h"
+ #include "chrome/browser/ungoogled_flag_entries.h"
+ #include "chrome/browser/bromite_flag_entries.h"
+--- a/chrome/browser/chrome_browser_main.cc
++++ b/chrome/browser/chrome_browser_main.cc
+@@ -145,6 +145,8 @@
+ #include "third_party/perfetto/include/perfetto/tracing/track.h"
+ #include "ui/base/l10n/l10n_util.h"
+ #include "ui/color/color_provider_manager.h"
++#include "ui/color/omarchy_theme.h"
++#include "ui/native_theme/native_theme.h"
+ #include "ui/gl/gl_switches.h"
+ 
+ // Per-platform #include blocks, in alphabetical order.
+@@ -1058,6 +1060,18 @@
+   ui::ColorProviderManager::Get().AppendColorProviderInitializer(
+       base::BindRepeating(AddChromeColorMixers));
+ 
++  // Radium: repaint the browser when the Omarchy theme changes. Updating the
++  // native themes rebuilds every color provider, and windows, tabs and WebUI
++  // pages pick the new colors up from there.
++  ui::omarchy::StartWatching(base::BindRepeating([] {
++    ui::NativeTheme* native_ui = ui::NativeTheme::GetInstanceForNativeUi();
++    native_ui->NotifyOnNativeThemeUpdated();
++    if (ui::NativeTheme* web = ui::NativeTheme::GetInstanceForWeb();
++        web != native_ui) {
++      web->NotifyOnNativeThemeUpdated();
++    }
++  }));
++
+   InitializeActionIdStringMapping();
+ }
+ 
+--- a/chrome/browser/ui/color/BUILD.gn
++++ b/chrome/browser/ui/color/BUILD.gn
+@@ -34,6 +34,8 @@
+     "material_side_panel_color_mixer.h",
+     "material_tab_strip_color_mixer.cc",
+     "material_tab_strip_color_mixer.h",
++    "omarchy_color_mixer.cc",
++    "omarchy_color_mixer.h",
+     "native_chrome_color_mixer.cc",
+     "native_chrome_color_mixer.h",
+     "new_tab_page_color_mixer.cc",
+--- a/chrome/browser/ui/color/chrome_color_mixers.cc
++++ b/chrome/browser/ui/color/chrome_color_mixers.cc
+@@ -20,6 +20,7 @@
+ #include "chrome/browser/ui/color/material_tab_strip_color_mixer.h"
+ #include "chrome/browser/ui/color/native_chrome_color_mixer.h"
+ #include "chrome/browser/ui/color/new_tab_page_color_mixer.h"
++#include "chrome/browser/ui/color/omarchy_color_mixer.h"
+ #include "chrome/browser/ui/color/omnibox_color_mixer.h"
+ #include "chrome/browser/ui/color/product_specifications_color_mixer.h"
+ #include "chrome/browser/ui/color/tab_strip_color_mixer.h"
+@@ -92,6 +93,10 @@
+     key.custom_theme->AddColorMixers(provider, key);
+   }
+ 
++  // Radium: the Omarchy theme wins over Chromium's and Helium's colors, and
++  // over the autogenerated theme Omarchy's BrowserThemeColor policy creates.
++  AddOmarchyColorMixer(provider, key);
++
+   if (key.app_controller) {
+     key.app_controller->AddColorMixers(provider, key);
+   }
+--- a/chrome/browser/ui/layout_constants.cc
++++ b/chrome/browser/ui/layout_constants.cc
+@@ -16,6 +16,7 @@
+ #include "components/prefs/pref_service.h"
+ #include "ui/base/pointer/touch_ui_controller.h"
+ #include "ui/base/ui_base_features.h"
++#include "ui/color/omarchy_theme.h"
+ #include "ui/gfx/geometry/insets.h"
+ 
+ #if BUILDFLAG(IS_CHROMEOS)
+@@ -77,7 +78,7 @@
+     case LayoutConstant::kLocationBarChildInternalSpacing:
+       return touch_ui ? 10 : (spacious ? 4 : 7);
+     case LayoutConstant::kLocationBarChildCornerRadius:
+-      return 6;
++      return ui::omarchy::ClampCornerRadius(6);
+     case LayoutConstant::kLocationBarChipIconSize:
+       return 16;
+     case LayoutConstant::kLocationBarChipPadding:
+@@ -188,7 +189,7 @@
+     case LayoutConstant::kMainBackgroundRegionCornerRadius:
+     case LayoutConstant::kToolbarCornerRadius:
+     case LayoutConstant::kVerticalTabCornerRadius:
+-      return 8;
++      return ui::omarchy::ClampCornerRadius(8);
+     case LayoutConstant::kVerticalTabHeight:
+       // Spacious density matches the height of horizontal tabs.
+       return spacious ? GetLayoutConstant(LayoutConstant::kLocationBarHeight)
+--- a/chrome/browser/ui/views/chrome_layout_provider.cc
++++ b/chrome/browser/ui/views/chrome_layout_provider.cc
+@@ -11,6 +11,7 @@
+ #include "chrome/browser/ui/ui_features.h"
+ #include "chrome/browser/ui/views/chrome_typography.h"
+ #include "components/omnibox/common/omnibox_features.h"
++#include "ui/color/omarchy_theme.h"
+ #include "ui/base/pointer/touch_ui_controller.h"
+ #include "ui/gfx/shadow_value.h"
+ #include "ui/views/layout/layout_provider.h"
+@@ -367,9 +368,9 @@
+     case kOmniboxExpandedRadius:
+       return GetCornerRadiusMetric(GetShapeSysToken(token));
+     case kRecentActivityFaviconContainerRadius:
+-      return 9;
++      return ui::omarchy::ClampCornerRadius(9);
+     case kActionAppMenuDividerAdjacentCornerRadius:
+-      return 2;
++      return ui::omarchy::ClampCornerRadius(2);
+   }
+   NOTREACHED();
+ }
+--- a/chrome/browser/ui/views/helium/BUILD.gn
++++ b/chrome/browser/ui/views/helium/BUILD.gn
+@@ -13,6 +13,7 @@
+   deps = [
+     "//build:buildflag_header_h",
+     "//chrome/browser/ui:layout_constants",
++    "//ui/color",
+   ]
+ 
+   if (is_mac) {
+--- a/chrome/browser/ui/views/helium/frame_corner_radius.cc
++++ b/chrome/browser/ui/views/helium/frame_corner_radius.cc
+@@ -4,20 +4,23 @@
+ 
+ #include "chrome/browser/ui/views/helium/frame_corner_radius.h"
+ 
++#include <algorithm>
++
+ #include "build/build_config.h"
+ #include "chrome/browser/ui/layout_constants.h"
++#include "ui/color/omarchy_theme.h"
+ 
+ int GetGenericFrameRadius() {
+-  return 8;
++  return ui::omarchy::ClampCornerRadius(8);
+ }
+ 
+ #if !BUILDFLAG(IS_MAC)
+ int GetSystemWindowRadius() {
+-  return 8;
++  return ui::omarchy::ClampCornerRadius(8);
+ }
+ #endif
+ 
+ int GetPaddedFrameRadius() {
+-  return GetSystemWindowRadius() -
+-         GetLayoutConstant(LayoutConstant::kHeliumBasePadding);
++  return std::max(0, GetSystemWindowRadius() -
++                         GetLayoutConstant(LayoutConstant::kHeliumBasePadding));
+ }
+--- a/chrome/browser/ui/views/location_bar/location_bar_view.cc
++++ b/chrome/browser/ui/views/location_bar/location_bar_view.cc
+@@ -126,6 +126,7 @@
+ #include "services/device/public/cpp/device_features.h"
+ #include "third_party/metrics_proto/omnibox_event.pb.h"
+ #include "third_party/skia/include/core/SkColor.h"
++#include "ui/color/omarchy_theme.h"
+ #include "ui/accessibility/ax_enums.mojom.h"
+ #include "ui/actions/actions.h"
+ #include "ui/base/dragdrop/drag_drop_types.h"
+@@ -1506,6 +1507,12 @@
+     // applied.
+     border_color = color_provider->GetColor(kColorLocationBarBorderOnMismatch);
+   }
++  if (!high_contrast && ui::omarchy::IsEnabled()) {
++    // Radium: an Omarchy control, outlined, and in the accent while focused.
++    border_color = color_provider->GetColor(
++        is_caret_visible ? ui::kColorFocusableBorderFocused
++                         : kColorLocationBarBorder);
++  }
+ 
+   if (is_popup_mode_) {
+     SetBackground(views::CreateSolidBackground(background_color_));
+--- a/chrome/browser/ui/views/omnibox/rounded_omnibox_results_frame.cc
++++ b/chrome/browser/ui/views/omnibox/rounded_omnibox_results_frame.cc
+@@ -20,6 +20,7 @@
+ #include "chrome/browser/ui/views/omnibox/omnibox_popup_presenter_base.h"
+ #include "chrome/browser/ui/views/omnibox/omnibox_popup_webui_base_content.h"
+ #include "components/omnibox/common/omnibox_features.h"
++#include "ui/color/omarchy_theme.h"
+ #include "ui/base/cursor/cursor.h"
+ #include "ui/base/metadata/metadata_header_macros.h"
+ #include "ui/base/metadata/metadata_impl_macros.h"
+@@ -235,7 +236,7 @@
+     LocationBar* location_bar,
+     bool forward_mouse_events)
+     : contents_(contents), forward_mouse_events_(forward_mouse_events) {
+-  const int corner_radius = 12;
++  const int corner_radius = ui::omarchy::ClampCornerRadius(12);
+   auto* webui_content = GetOmniboxPopupWebUIBaseContent();
+   // When the page paints the popup's shadow, this frame must not paint a
+   // background, rounded corners or a shadow: the renderer draws all of them,
+@@ -366,6 +367,8 @@
+       elevation == 0 ? views::BubbleBorder::Shadow::NO_SHADOW
+                      : views::BubbleBorder::Shadow::STANDARD_SHADOW);
+   border->set_rounded_corners(gfx::RoundedCornersF(corner_radius));
++  // Radium: outlined like the Omarchy launcher.
++  border->set_omarchy_border_color_id(kColorOmniboxBubbleOutline);
+   if (elevation > 0) {
+     border->set_md_shadow_elevation(elevation);
+   }
+--- a/chrome/browser/ui/views/tabs/common/horizontal_tab_style_views.cc
++++ b/chrome/browser/ui/views/tabs/common/horizontal_tab_style_views.cc
+@@ -20,6 +20,7 @@
+ #include "chrome/browser/ui/tabs/features.h"
+ #include "chrome/browser/ui/tabs/tab_style.h"
+ #include "chrome/browser/ui/views/helium/native_frame_materials.h"
++#include "ui/color/omarchy_theme.h"
+ #include "ui/gfx/color_utils.h"
+ #include "chrome/browser/ui/ui_features.h"
+ #include "chrome/browser/ui/views/frame/browser_frame_view.h"
+@@ -902,7 +903,9 @@
+   // To maintain a round-rect appearance, ensure at least one third of the top
+   // of the tab is flat.
+   const float radius = top_width / 3.f;
+-  return std::clamp<float>(radius, 0, ideal_radius);
++  // Radium: tabs take Hyprland's window rounding under Omarchy.
++  return ui::omarchy::ClampCornerRadius(
++      std::clamp<float>(radius, 0, ideal_radius));
+ }
+ 
+ gfx::RectF HorizontalTabStyleViews::ScaleAndAlignBounds(
+--- a/ui/color/omarchy_theme.h
++++ b/ui/color/omarchy_theme.h
+@@ -0,0 +1,90 @@
++// Copyright 2026 The Radium Authors
++// You can use, redistribute, and/or modify this source code under
++// the terms of the GPL-3.0 license that can be found in the LICENSE file.
++
++#ifndef UI_COLOR_OMARCHY_THEME_H_
++#define UI_COLOR_OMARCHY_THEME_H_
++
++#include <optional>
++#include <string_view>
++
++#include "base/component_export.h"
++#include "base/functional/callback_forward.h"
++#include "third_party/skia/include/core/SkColor.h"
++
++// Radium follows the Omarchy desktop theme. The palette comes from
++// ~/.local/state/omarchy/current/theme/colors.toml and the surface tokens
++// (menu and popup borders, control fills) from shell.toml next to it, the
++// same files the Omarchy shell reads. Corner rounding follows Hyprland's
++// decoration:rounding, like Omarchy's own apps. All of this lives on the
++// browser UI thread.
++namespace ui::omarchy {
++
++struct COMPONENT_EXPORT(COLOR) Palette {
++  bool operator==(const Palette&) const = default;
++
++  // True for dark themes (colors.toml `mode`, else the background's
++  // lightness). The palette is applied only to color providers of the same
++  // mode, so light web content keeps Chromium's light colors.
++  bool dark = true;
++
++  SkColor background = SK_ColorBLACK;
++  SkColor foreground = SK_ColorWHITE;
++  SkColor accent = SK_ColorWHITE;
++  SkColor muted = SK_ColorGRAY;
++  SkColor selection = SK_ColorGRAY;
++  SkColor lighter_background = SK_ColorBLACK;
++  SkColor dark_foreground = SK_ColorGRAY;
++  SkColor light_foreground = SK_ColorWHITE;
++  SkColor red = SK_ColorRED;
++  SkColor yellow = SK_ColorYELLOW;
++  SkColor green = SK_ColorGREEN;
++  SkColor cyan = SK_ColorCYAN;
++  SkColor blue = SK_ColorBLUE;
++  SkColor magenta = SK_ColorMAGENTA;
++
++  // shell.toml surfaces.
++  SkColor popup_border = SK_ColorWHITE;
++  SkColor menu_border = SK_ColorWHITE;
++  SkColor menu_selected_text = SK_ColorWHITE;
++
++  // shell.toml [controls] and [menu] alphas, applied to the foreground over
++  // the background.
++  float normal_fill_alpha = 0.04f;
++  float normal_border_alpha = 0.4f;
++  float hover_fill_alpha = 0.08f;
++  float selected_fill_alpha = 0.18f;
++  float pressed_fill_alpha = 0.22f;
++  float menu_selected_alpha = 0.08f;
++};
++
++// Builds a palette from the text of colors.toml and shell.toml (which may be
++// empty). Returns nullopt when colors.toml lacks a background or foreground.
++COMPONENT_EXPORT(COLOR)
++std::optional<Palette> ParsePalette(std::string_view colors_toml,
++                                    std::string_view shell_toml);
++
++// Whether Radium is following an Omarchy theme: the RadiumOmarchyTheme flag
++// is on and colors.toml was read. The first call reads the theme files.
++COMPONENT_EXPORT(COLOR) bool IsEnabled();
++
++// The current palette, or nullptr when IsEnabled() is false.
++COMPONENT_EXPORT(COLOR) const Palette* GetPalette();
++
++// Whether the browser UI should use the Omarchy font (fontconfig's
++// "monospace", which `omarchy font set` points at the chosen font).
++COMPONENT_EXPORT(COLOR) bool ShouldUseOmarchyFont();
++
++// Caps a corner radius at Hyprland's window rounding, so corners match the
++// windows (square on Omarchy's default). Returns `radius` unchanged when
++// IsEnabled() is false.
++COMPONENT_EXPORT(COLOR) int ClampCornerRadius(int radius);
++COMPONENT_EXPORT(COLOR) float ClampCornerRadius(float radius);
++
++// Watches the Omarchy theme for switches and edits, and runs `on_change` on
++// the calling (UI) sequence after the palette or rounding changed.
++COMPONENT_EXPORT(COLOR) void StartWatching(base::RepeatingClosure on_change);
++
++}  // namespace ui::omarchy
++
++#endif  // UI_COLOR_OMARCHY_THEME_H_
+--- a/ui/color/omarchy_theme.cc
++++ b/ui/color/omarchy_theme.cc
+@@ -0,0 +1,484 @@
++// Copyright 2026 The Radium Authors
++// You can use, redistribute, and/or modify this source code under
++// the terms of the GPL-3.0 license that can be found in the LICENSE file.
++
++#ifdef UNSAFE_BUFFERS_BUILD
++#pragma allow_unsafe_buffers
++#endif
++
++#include "ui/color/omarchy_theme.h"
++
++#include <algorithm>
++#include <array>
++#include <memory>
++#include <string>
++#include <utility>
++
++#include "base/containers/flat_map.h"
++#include "base/feature_list.h"
++#include "base/functional/bind.h"
++#include "base/functional/callback.h"
++#include "base/no_destructor.h"
++#include "base/strings/string_number_conversions.h"
++#include "base/strings/string_split.h"
++#include "base/strings/string_util.h"
++#include "build/build_config.h"
++#include "ui/base/ui_base_features.h"
++#include "ui/gfx/color_utils.h"
++
++#if BUILDFLAG(IS_LINUX)
++#include <sys/socket.h>
++#include <sys/time.h>
++#include <sys/un.h>
++#include <unistd.h>
++
++#include "base/environment.h"
++#include "base/files/file_path.h"
++#include "base/files/file_path_watcher.h"
++#include "base/files/file_util.h"
++#include "base/files/scoped_file.h"
++#include "base/json/json_reader.h"
++#include "base/posix/eintr_wrapper.h"
++#include "base/task/sequenced_task_runner.h"
++#include "base/task/thread_pool.h"
++#include "base/threading/thread_restrictions.h"
++#include "base/timer/timer.h"
++#include "base/values.h"
++#endif
++
++namespace ui {
++
++#if BUILDFLAG(IS_LINUX)
++// Reads two small theme files and asks Hyprland one question once, before the
++// first window is drawn, so the browser never flashes the stock colors.
++class ScopedAllowBlockingForOmarchyTheme : public base::ScopedAllowBlocking {};
++#endif
++
++namespace omarchy {
++
++namespace {
++
++using TomlMap = base::flat_map<std::string, std::string>;
++
++// Reads the flat subset of TOML Omarchy writes: [sections], `key = "string"`
++// and `key = number`, with # comments. Keys become "section.key".
++TomlMap ParseToml(std::string_view text) {
++  std::vector<std::pair<std::string, std::string>> entries;
++  std::string section;
++  for (std::string_view line : base::SplitStringPiece(
++           text, "\n", base::TRIM_WHITESPACE, base::SPLIT_WANT_NONEMPTY)) {
++    if (line.starts_with('#')) {
++      continue;
++    }
++    if (line.starts_with('[')) {
++      const size_t end = line.find(']');
++      if (end != std::string_view::npos) {
++        section = std::string(base::TrimWhitespaceASCII(
++                      line.substr(1, end - 1), base::TRIM_ALL)) +
++                  ".";
++      }
++      continue;
++    }
++    const size_t equals = line.find('=');
++    if (equals == std::string_view::npos) {
++      continue;
++    }
++    std::string_view key =
++        base::TrimWhitespaceASCII(line.substr(0, equals), base::TRIM_ALL);
++    std::string_view value =
++        base::TrimWhitespaceASCII(line.substr(equals + 1), base::TRIM_ALL);
++    if (value.starts_with('"')) {
++      // Colors are quoted ("#24273a"), so strip quotes before comments.
++      const size_t close = value.find('"', 1);
++      value = close == std::string_view::npos ? value.substr(1)
++                                              : value.substr(1, close - 1);
++    } else {
++      value = base::TrimWhitespaceASCII(value.substr(0, value.find('#')),
++                                        base::TRIM_ALL);
++    }
++    entries.emplace_back(section + std::string(key), std::string(value));
++  }
++  // Later duplicates win, as in the shell.
++  std::reverse(entries.begin(), entries.end());
++  return TomlMap(std::move(entries));
++}
++
++// Accepts #rrggbb, #rrggbbaa, and Hyprland's rgb(rrggbb) / rgba(rrggbbaa).
++std::optional<SkColor> ParseHexColor(std::string_view value) {
++  value = base::TrimWhitespaceASCII(value, base::TRIM_ALL);
++  for (std::string_view prefix : {"rgba(", "rgb("}) {
++    if (value.starts_with(prefix) && value.ends_with(')')) {
++      value = value.substr(prefix.size(), value.size() - prefix.size() - 1);
++      break;
++    }
++  }
++  if (value.starts_with('#')) {
++    value.remove_prefix(1);
++  }
++  if (value.size() != 6 && value.size() != 8) {
++    return std::nullopt;
++  }
++  uint32_t parsed = 0;
++  if (!base::HexStringToUInt(value, &parsed)) {
++    return std::nullopt;
++  }
++  if (value.size() == 6) {
++    return SkColorSetRGB((parsed >> 16) & 0xff, (parsed >> 8) & 0xff,
++                         parsed & 0xff);
++  }
++  return SkColorSetARGB(parsed & 0xff, (parsed >> 24) & 0xff,
++                        (parsed >> 16) & 0xff, (parsed >> 8) & 0xff);
++}
++
++SkColor Mix(SkColor foreground, SkColor background, float alpha) {
++  return color_utils::AlphaBlend(foreground, background,
++                                 std::clamp(alpha, 0.0f, 1.0f));
++}
++
++// Resolves a shell.toml color the way the shell's Color.flatColor() does:
++// a palette role, a reference to another key ("hyprland.active-border"), a
++// hex color, or a gradient, of which the first color is used.
++std::optional<SkColor> ResolveShellColor(const TomlMap& shell,
++                                         const Palette& palette,
++                                         std::string value) {
++  for (int depth = 0; depth < 8; ++depth) {
++    std::string token;
++    for (std::string_view part : base::SplitStringPiece(
++             value, " \t", base::TRIM_WHITESPACE, base::SPLIT_WANT_NONEMPTY)) {
++      if (!part.ends_with("deg")) {
++        token = std::string(part);
++        break;
++      }
++    }
++    const std::string role = base::ToLowerASCII(token);
++    if (auto it = shell.find(role); it != shell.end() && it->second != token) {
++      value = it->second;
++      continue;
++    }
++    if (role == "foreground" || role == "text") {
++      return palette.foreground;
++    }
++    if (role == "accent") {
++      return palette.accent;
++    }
++    if (role == "background") {
++      return palette.background;
++    }
++    if (role == "muted") {
++      return palette.muted;
++    }
++    if (role == "urgent") {
++      return palette.red;
++    }
++    if (role == "transparent") {
++      return SK_ColorTRANSPARENT;
++    }
++    return ParseHexColor(token);
++  }
++  return std::nullopt;
++}
++
++struct LoadResult {
++  std::optional<Palette> palette;
++  int rounding = 0;
++};
++
++struct State {
++  // Whether the first, synchronous load has happened.
++  bool loaded = false;
++  LoadResult current;
++  base::RepeatingClosure on_change;
++};
++
++State& GetState() {
++  static base::NoDestructor<State> state;
++  return *state;
++}
++
++#if BUILDFLAG(IS_LINUX)
++
++base::FilePath GetCurrentDir() {
++  // Omarchy always keeps its state under ~/.local/state, regardless of
++  // XDG_STATE_HOME.
++  return base::GetHomeDir().Append(".local/state/omarchy/current");
++}
++
++// Asks Hyprland for decoration:rounding over its control socket, as
++// `hyprctl getoption` does. Returns nullopt outside Hyprland.
++std::optional<int> QueryHyprlandRounding() {
++  std::unique_ptr<base::Environment> env = base::Environment::Create();
++  const std::optional<std::string> runtime_dir = env->GetVar("XDG_RUNTIME_DIR");
++  const std::optional<std::string> signature =
++      env->GetVar("HYPRLAND_INSTANCE_SIGNATURE");
++  if (!runtime_dir || !signature || signature->empty() ||
++      signature->find('/') != std::string::npos) {
++    return std::nullopt;
++  }
++  const std::string path =
++      *runtime_dir + "/hypr/" + *signature + "/.socket.sock";
++
++  sockaddr_un address = {};
++  address.sun_family = AF_UNIX;
++  if (path.size() >= sizeof(address.sun_path)) {
++    return std::nullopt;
++  }
++  std::copy(path.begin(), path.end(), address.sun_path);
++
++  base::ScopedFD socket_fd(socket(AF_UNIX, SOCK_STREAM | SOCK_CLOEXEC, 0));
++  if (!socket_fd.is_valid()) {
++    return std::nullopt;
++  }
++  // Never let a stuck compositor stall the browser.
++  const timeval timeout = {.tv_sec = 0, .tv_usec = 300 * 1000};
++  setsockopt(socket_fd.get(), SOL_SOCKET, SO_RCVTIMEO, &timeout,
++             sizeof(timeout));
++  setsockopt(socket_fd.get(), SOL_SOCKET, SO_SNDTIMEO, &timeout,
++             sizeof(timeout));
++  if (HANDLE_EINTR(connect(socket_fd.get(),
++                           reinterpret_cast<const sockaddr*>(&address),
++                           sizeof(address))) != 0) {
++    return std::nullopt;
++  }
++  constexpr std::string_view kRequest = "j/getoption decoration:rounding";
++  if (!base::WriteFileDescriptor(socket_fd.get(), kRequest)) {
++    return std::nullopt;
++  }
++  std::string response;
++  std::array<char, 512> buffer;
++  while (response.size() < 4096) {
++    const ssize_t count =
++        HANDLE_EINTR(read(socket_fd.get(), buffer.data(), buffer.size()));
++    if (count <= 0) {
++      break;
++    }
++    response.append(buffer.data(), static_cast<size_t>(count));
++  }
++  std::optional<base::DictValue> json = base::JSONReader::ReadDict(
++      response, base::JSON_PARSE_RFC);
++  if (!json) {
++    return std::nullopt;
++  }
++  const std::optional<int> rounding = json->FindInt("int");
++  if (!rounding) {
++    return std::nullopt;
++  }
++  return std::clamp(*rounding, 0, 32);
++}
++
++LoadResult LoadBlocking() {
++  LoadResult result;
++  const base::FilePath theme_dir = GetCurrentDir().Append("theme");
++  std::string colors;
++  if (!base::ReadFileToStringWithMaxSize(theme_dir.Append("colors.toml"),
++                                         &colors, 64 * 1024)) {
++    return result;
++  }
++  std::string shell;
++  if (!base::ReadFileToStringWithMaxSize(theme_dir.Append("shell.toml"),
++                                         &shell, 256 * 1024)) {
++    shell.clear();
++  }
++  result.palette = ParsePalette(colors, shell);
++  result.rounding = QueryHyprlandRounding().value_or(0);
++  return result;
++}
++
++void Apply(LoadResult result) {
++  State& state = GetState();
++  const bool changed = result.palette != state.current.palette ||
++                       result.rounding != state.current.rounding;
++  state.current = std::move(result);
++  if (changed && state.on_change) {
++    state.on_change.Run();
++  }
++}
++
++// Lives on a background sequence. A theme switch replaces
++// current/theme and rewrites theme.name and theme.generation in current/,
++// while editing a user theme rewrites files inside current/theme, so both
++// directories are watched.
++class Watcher {
++ public:
++  Watcher(scoped_refptr<base::SequencedTaskRunner> reply_runner)
++      : reply_runner_(std::move(reply_runner)) {}
++
++  void Start() {
++    current_watcher_.Watch(GetCurrentDir(),
++                           base::FilePathWatcher::Type::kNonRecursive,
++                           base::BindRepeating(&Watcher::OnChanged,
++                                               base::Unretained(this)));
++    ArmThemeWatcher();
++  }
++
++ private:
++  void ArmThemeWatcher() {
++    // A switch swaps the theme directory, so watch the new one afresh.
++    theme_watcher_ = std::make_unique<base::FilePathWatcher>();
++    theme_watcher_->Watch(GetCurrentDir().Append("theme"),
++                          base::FilePathWatcher::Type::kNonRecursive,
++                          base::BindRepeating(&Watcher::OnChanged,
++                                              base::Unretained(this)));
++  }
++
++  void OnChanged(const base::FilePath& path, bool error) {
++    // A switch touches many files over a few hundred milliseconds; read the
++    // theme once it settles.
++    debounce_.Start(FROM_HERE, base::Milliseconds(400),
++                    base::BindOnce(&Watcher::Reload, base::Unretained(this)));
++  }
++
++  void Reload() {
++    ArmThemeWatcher();
++    reply_runner_->PostTask(FROM_HERE,
++                            base::BindOnce(&Apply, LoadBlocking()));
++  }
++
++  scoped_refptr<base::SequencedTaskRunner> reply_runner_;
++  base::FilePathWatcher current_watcher_;
++  std::unique_ptr<base::FilePathWatcher> theme_watcher_;
++  base::OneShotTimer debounce_;
++};
++
++#endif  // BUILDFLAG(IS_LINUX)
++
++const LoadResult& EnsureLoaded() {
++  State& state = GetState();
++#if BUILDFLAG(IS_LINUX)
++  // Features can't be read before the FeatureList exists; try again later.
++  if (!state.loaded && base::FeatureList::GetInstance()) {
++    state.loaded = true;
++    if (base::FeatureList::IsEnabled(::features::kRadiumOmarchyTheme)) {
++      ScopedAllowBlockingForOmarchyTheme allow_blocking;
++      state.current = LoadBlocking();
++    }
++  }
++#endif
++  return state.current;
++}
++
++}  // namespace
++
++std::optional<Palette> ParsePalette(std::string_view colors_toml,
++                                    std::string_view shell_toml) {
++  const TomlMap colors = ParseToml(colors_toml);
++  auto color = [&colors](std::string_view key) -> std::optional<SkColor> {
++    auto it = colors.find(std::string(key));
++    return it == colors.end() ? std::nullopt : ParseHexColor(it->second);
++  };
++
++  const std::optional<SkColor> background = color("background");
++  const std::optional<SkColor> foreground = color("foreground");
++  if (!background || !foreground) {
++    return std::nullopt;
++  }
++
++  Palette p;
++  p.background = *background;
++  p.foreground = *foreground;
++  if (auto mode = colors.find("mode"); mode != colors.end()) {
++    p.dark = mode->second != "light";
++  } else {
++    p.dark = color_utils::IsDark(p.background);
++  }
++
++  // Older and third-party themes may only carry the terminal colors.
++  p.red = color("red").value_or(color("color1").value_or(SK_ColorRED));
++  p.green = color("green").value_or(color("color2").value_or(SK_ColorGREEN));
++  p.yellow =
++      color("yellow").value_or(color("color3").value_or(SK_ColorYELLOW));
++  p.blue = color("blue").value_or(color("color4").value_or(SK_ColorBLUE));
++  p.magenta =
++      color("magenta").value_or(color("color5").value_or(SK_ColorMAGENTA));
++  p.cyan = color("cyan").value_or(color("color6").value_or(SK_ColorCYAN));
++
++  p.accent = color("accent").value_or(p.blue);
++  p.muted = color("muted").value_or(Mix(p.foreground, p.background, 0.35f));
++  p.selection = color("selection").value_or(
++      color("selection_background")
++          .value_or(Mix(p.accent, p.background, 0.35f)));
++  p.lighter_background = color("lighter_background")
++                             .value_or(Mix(p.foreground, p.background, 0.08f));
++  p.dark_foreground = color("dark_foreground")
++                          .value_or(Mix(p.foreground, p.background, 0.55f));
++  p.light_foreground = color("light_foreground")
++                           .value_or(Mix(p.foreground, p.background, 0.85f));
++
++  const TomlMap shell = ParseToml(shell_toml);
++  auto shell_color = [&](std::string_view key, SkColor fallback) {
++    auto it = shell.find(std::string(key));
++    if (it == shell.end()) {
++      return fallback;
++    }
++    return ResolveShellColor(shell, p, it->second).value_or(fallback);
++  };
++  auto shell_alpha = [&shell](std::string_view key, float fallback) {
++    auto it = shell.find(std::string(key));
++    double value = 0;
++    if (it == shell.end() || !base::StringToDouble(it->second, &value)) {
++      return fallback;
++    }
++    return std::clamp(static_cast<float>(value), 0.0f, 1.0f);
++  };
++
++  // Defaults mirror the shell's: popups take the active window border
++  // (accent), menus and the launcher the foreground.
++  p.popup_border = shell_color("popups.border", p.accent);
++  p.menu_border = shell_color("menu.border", p.foreground);
++  p.menu_selected_text = shell_color("menu.selected-text", p.accent);
++
++  p.normal_fill_alpha = shell_alpha("controls.normal-fill-alpha", 0.04f);
++  p.normal_border_alpha = shell_alpha("controls.normal-border-alpha", 0.4f);
++  p.hover_fill_alpha = shell_alpha("controls.hover-cursor-fill-alpha", 0.08f);
++  p.selected_fill_alpha = shell_alpha("controls.selected-fill-alpha", 0.18f);
++  p.pressed_fill_alpha = shell_alpha("controls.pressed-fill-alpha", 0.22f);
++  p.menu_selected_alpha =
++      shell_alpha("menu.selected-background-alpha", 0.08f);
++  return p;
++}
++
++bool IsEnabled() {
++  return EnsureLoaded().palette.has_value();
++}
++
++const Palette* GetPalette() {
++  const LoadResult& current = EnsureLoaded();
++  return current.palette ? &*current.palette : nullptr;
++}
++
++bool ShouldUseOmarchyFont() {
++  return IsEnabled() &&
++         base::FeatureList::IsEnabled(::features::kRadiumOmarchyFont);
++}
++
++int ClampCornerRadius(int radius) {
++  return IsEnabled() ? std::min(radius, EnsureLoaded().rounding) : radius;
++}
++
++float ClampCornerRadius(float radius) {
++  return IsEnabled()
++             ? std::min(radius, static_cast<float>(EnsureLoaded().rounding))
++             : radius;
++}
++
++void StartWatching(base::RepeatingClosure on_change) {
++#if BUILDFLAG(IS_LINUX)
++  EnsureLoaded();
++  State& state = GetState();
++  if (state.on_change ||
++      !base::FeatureList::IsEnabled(::features::kRadiumOmarchyTheme)) {
++    return;
++  }
++  state.on_change = std::move(on_change);
++  scoped_refptr<base::SequencedTaskRunner> task_runner =
++      base::ThreadPool::CreateSequencedTaskRunner(
++          {base::MayBlock(), base::TaskPriority::USER_VISIBLE,
++           base::TaskShutdownBehavior::SKIP_ON_SHUTDOWN});
++  // The watcher lives for the rest of the browser's life.
++  auto* watcher = new Watcher(base::SequencedTaskRunner::GetCurrentDefault());
++  task_runner->PostTask(
++      FROM_HERE, base::BindOnce(&Watcher::Start, base::Unretained(watcher)));
++#endif
++}
++
++}  // namespace omarchy
++}  // namespace ui
+--- a/chrome/browser/ui/color/omarchy_color_mixer.h
++++ b/chrome/browser/ui/color/omarchy_color_mixer.h
+@@ -0,0 +1,20 @@
++// Copyright 2026 The Radium Authors
++// You can use, redistribute, and/or modify this source code under
++// the terms of the GPL-3.0 license that can be found in the LICENSE file.
++
++#ifndef CHROME_BROWSER_UI_COLOR_OMARCHY_COLOR_MIXER_H_
++#define CHROME_BROWSER_UI_COLOR_OMARCHY_COLOR_MIXER_H_
++
++#include "ui/color/color_provider_key.h"
++
++namespace ui {
++class ColorProvider;
++}
++
++// Paints the browser in the current Omarchy theme (see
++// ui/color/omarchy_theme.h). Added after every other Chrome mixer, so its
++// system tokens feed every recipe that refers to them.
++void AddOmarchyColorMixer(ui::ColorProvider* provider,
++                          const ui::ColorProviderKey& key);
++
++#endif  // CHROME_BROWSER_UI_COLOR_OMARCHY_COLOR_MIXER_H_
+--- a/chrome/browser/ui/color/omarchy_color_mixer.cc
++++ b/chrome/browser/ui/color/omarchy_color_mixer.cc
+@@ -0,0 +1,432 @@
++// Copyright 2026 The Radium Authors
++// You can use, redistribute, and/or modify this source code under
++// the terms of the GPL-3.0 license that can be found in the LICENSE file.
++
++#include "chrome/browser/ui/color/omarchy_color_mixer.h"
++
++#include <algorithm>
++
++#include "chrome/browser/ui/color/chrome_color_id.h"
++#include "ui/color/color_id.h"
++#include "ui/color/color_mixer.h"
++#include "ui/color/color_provider.h"
++#include "ui/color/color_recipe.h"
++#include "ui/color/omarchy_theme.h"
++#include "ui/gfx/color_utils.h"
++
++namespace {
++
++// Omarchy's surfaces are one flat background; controls, hovers and selections
++// are the foreground laid over it at the shell's alphas, borders are `muted`
++// or the foreground at the control border alpha, and the accent marks focus
++// and the primary action (with background-colored text, as in Omarchy's
++// VS Code and Obsidian themes).
++class Roles {
++ public:
++  explicit Roles(const ui::omarchy::Palette& palette) : p_(palette) {}
++
++  SkColor bg() const { return p_.background; }
++  SkColor fg() const { return p_.foreground; }
++  SkColor accent() const { return p_.accent; }
++
++  // The foreground over the background at `alpha`, as an opaque color.
++  SkColor Over(float alpha) const {
++    return color_utils::AlphaBlend(p_.foreground, p_.background, alpha);
++  }
++  // The foreground at `alpha`, for overlays painted on top of something.
++  SkColor Overlay(float alpha) const {
++    return SkColorSetA(p_.foreground, Alpha(alpha));
++  }
++  SkColor AccentOver(float alpha) const {
++    return color_utils::AlphaBlend(p_.accent, p_.background, alpha);
++  }
++  static SkAlpha Alpha(float alpha) {
++    return static_cast<SkAlpha>(std::clamp(alpha, 0.0f, 1.0f) * 255 + 0.5f);
++  }
++
++  SkColor normal_fill() const { return Over(p_.normal_fill_alpha); }
++  SkColor hover_fill() const { return Over(p_.hover_fill_alpha); }
++  SkColor selected_fill() const { return Over(p_.selected_fill_alpha); }
++  SkColor pressed_fill() const { return Over(p_.pressed_fill_alpha); }
++  SkColor control_border() const { return Over(p_.normal_border_alpha); }
++  SkColor secondary_text() const { return Over(0.7f); }
++  SkColor subtle_text() const { return Over(0.55f); }
++
++  // Text on an accent-colored surface: the background, unless the theme's
++  // accent is too close to it to read.
++  SkColor on_accent() const { return OnColor(p_.accent); }
++  SkColor OnColor(SkColor surface) const {
++    return color_utils::GetContrastRatio(p_.background, surface) >= 3.0f
++               ? p_.background
++               : color_utils::GetColorWithMaxContrast(surface);
++  }
++
++  const ui::omarchy::Palette& p() const { return p_; }
++
++ private:
++  const ui::omarchy::Palette& p_;
++};
++
++void AddSysColors(ui::ColorMixer& mixer, const Roles& r) {
++  const ui::omarchy::Palette& p = r.p();
++
++  mixer[ui::kColorSysPrimary] = {r.accent()};
++  mixer[ui::kColorSysOnPrimary] = {r.on_accent()};
++  mixer[ui::kColorSysPrimaryContainer] = {r.AccentOver(0.3f)};
++  mixer[ui::kColorSysOnPrimaryContainer] = {r.fg()};
++  mixer[ui::kColorSysSecondary] = {p.light_foreground};
++  mixer[ui::kColorSysOnSecondary] = {r.bg()};
++  mixer[ui::kColorSysSecondaryContainer] = {r.selected_fill()};
++  mixer[ui::kColorSysOnSecondaryContainer] = {r.fg()};
++  mixer[ui::kColorSysTertiary] = {p.cyan};
++  mixer[ui::kColorSysOnTertiary] = {r.OnColor(p.cyan)};
++  mixer[ui::kColorSysTertiaryContainer] = {
++      color_utils::AlphaBlend(p.cyan, p.background, 0.3f)};
++  mixer[ui::kColorSysOnTertiaryContainer] = {r.fg()};
++  mixer[ui::kColorSysError] = {p.red};
++  mixer[ui::kColorSysOnError] = {r.OnColor(p.red)};
++  mixer[ui::kColorSysErrorContainer] = {
++      color_utils::AlphaBlend(p.red, p.background, 0.3f)};
++  mixer[ui::kColorSysOnErrorContainer] = {r.fg()};
++
++  mixer[ui::kColorSysOnSurface] = {r.fg()};
++  mixer[ui::kColorSysOnSurfaceVariant] = {r.secondary_text()};
++  mixer[ui::kColorSysOnSurfaceSecondary] = {r.secondary_text()};
++  mixer[ui::kColorSysOnSurfaceSubtle] = {r.subtle_text()};
++  mixer[ui::kColorSysOnSurfacePrimary] = {r.fg()};
++  mixer[ui::kColorSysOnSurfacePrimaryInactive] = {r.secondary_text()};
++  mixer[ui::kColorSysOutline] = {p.muted};
++  mixer[ui::kColorSysNeutralOutline] = {p.muted};
++  mixer[ui::kColorSysTonalOutline] = {r.AccentOver(0.6f)};
++  mixer[ui::kColorSysSurfaceVariant] = {r.Over(0.1f)};
++  mixer[ui::kColorSysDivider] = {p.muted};
++
++  mixer[ui::kColorSysInverseSurface] = {r.fg()};
++  mixer[ui::kColorSysInverseOnSurface] = {r.bg()};
++  mixer[ui::kColorSysInversePrimary] = {r.accent()};
++  mixer[ui::kColorSysInverseSurfacePrimary] = {r.accent()};
++
++  // Flat surfaces, with only a hint of elevation.
++  mixer[ui::kColorSysSurface] = {r.bg()};
++  mixer[ui::kColorSysSurface1] = {r.Over(0.02f)};
++  mixer[ui::kColorSysSurface2] = {r.Over(0.03f)};
++  mixer[ui::kColorSysSurface3] = {r.Over(0.04f)};
++  mixer[ui::kColorSysSurface4] = {r.Over(0.05f)};
++  mixer[ui::kColorSysSurface5] = {r.Over(0.06f)};
++  mixer[ui::kColorSysSurfaceContainerLowest] = {r.bg()};
++  mixer[ui::kColorSysSurfaceContainerLow] = {r.Over(0.02f)};
++  mixer[ui::kColorSysSurfaceContainer] = {r.normal_fill()};
++  mixer[ui::kColorSysSurfaceContainerHigh] = {r.Over(0.06f)};
++  mixer[ui::kColorSysSurfaceContainerHighest] = {r.hover_fill()};
++  mixer[ui::kColorSysSurfaceSection] = {r.normal_fill()};
++  mixer[ui::kColorSysBaseContainerOnSurface] = {r.normal_fill()};
++  mixer[ui::kColorSysNeutralContainer] = {r.hover_fill()};
++  mixer[ui::kColorSysTonalContainer] = {r.AccentOver(0.25f)};
++  mixer[ui::kColorSysOnTonalContainer] = {r.fg()};
++  mixer[ui::kColorSysBaseTonalContainer] = {r.AccentOver(0.12f)};
++  mixer[ui::kColorSysOnBaseTonalContainer] = {r.fg()};
++
++  mixer[ui::kColorSysBase] = {r.bg()};
++  mixer[ui::kColorSysBaseContainer] = {r.normal_fill()};
++  mixer[ui::kColorSysBaseContainerElevated] = {r.Over(0.06f)};
++  mixer[ui::kColorSysOmniboxContainer] = {r.normal_fill()};
++
++  mixer[ui::kColorSysHeader] = {r.bg()};
++  mixer[ui::kColorSysHeaderInactive] = {r.bg()};
++  mixer[ui::kColorSysHeaderContainer] = {r.normal_fill()};
++  mixer[ui::kColorSysHeaderContainerInactive] = {r.normal_fill()};
++  mixer[ui::kColorSysOnHeaderDivider] = {p.muted};
++  mixer[ui::kColorSysOnHeaderDividerInactive] = {p.muted};
++  mixer[ui::kColorSysOnHeaderPrimary] = {r.fg()};
++  mixer[ui::kColorSysOnHeaderPrimaryInactive] = {r.secondary_text()};
++
++  // Interaction states, using the shell's control alphas.
++  mixer[ui::kColorSysStateHoverOnProminent] = {
++      SkColorSetA(r.on_accent(), Roles::Alpha(p.hover_fill_alpha))};
++  mixer[ui::kColorSysStateHoverOnSubtle] = {r.Overlay(p.hover_fill_alpha)};
++  mixer[ui::kColorSysStateRippleNeutralOnProminent] = {
++      SkColorSetA(r.on_accent(), Roles::Alpha(p.pressed_fill_alpha))};
++  mixer[ui::kColorSysStateRippleNeutralOnSubtle] = {
++      r.Overlay(p.pressed_fill_alpha)};
++  mixer[ui::kColorSysStateRipplePrimary] = {
++      SkColorSetA(r.accent(), Roles::Alpha(0.32f))};
++  mixer[ui::kColorSysStateHoverDimBlendProtection] = {
++      r.Overlay(p.hover_fill_alpha)};
++  mixer[ui::kColorSysStateHoverBrightBlendProtection] = {
++      r.Overlay(p.hover_fill_alpha)};
++  mixer[ui::kColorSysStateHover] = {r.Overlay(p.hover_fill_alpha)};
++  mixer[ui::kColorSysStateFocus] = {r.Overlay(p.hover_fill_alpha)};
++  mixer[ui::kColorSysStatePressed] = {r.Overlay(p.pressed_fill_alpha)};
++  mixer[ui::kColorSysStateOnHeaderHover] = {r.Overlay(p.hover_fill_alpha)};
++  mixer[ui::kColorSysStateHeaderHover] = {r.hover_fill()};
++  mixer[ui::kColorSysStateHeaderHoverInactive] = {r.hover_fill()};
++  mixer[ui::kColorSysStateHeaderSelect] = {
++      r.Overlay(p.selected_fill_alpha)};
++  mixer[ui::kColorSysStateFocusRing] = {r.accent()};
++  mixer[ui::kColorSysStateFocusRingInverse] = {r.bg()};
++  mixer[ui::kColorSysStateFocusHighlight] = {
++      SkColorSetA(r.accent(), Roles::Alpha(0.2f))};
++  mixer[ui::kColorSysStateTextHighlight] = {p.selection};
++  mixer[ui::kColorSysStateOnTextHighlight] = {r.fg()};
++  mixer[ui::kColorSysStateDisabled] = {r.Overlay(0.38f)};
++  mixer[ui::kColorSysStateDisabledContainer] = {r.Overlay(0.12f)};
++  mixer[ui::kColorSysStateInactiveRing] = {p.muted};
++  mixer[ui::kColorSysStateScrim] = {
++      SkColorSetA(r.bg(), Roles::Alpha(0.5f))};
++
++  // Omarchy draws no shadows.
++  mixer[ui::kColorSysShadow] = {SK_ColorTRANSPARENT};
++}
++
++void AddUiColors(ui::ColorMixer& mixer, const Roles& r) {
++  const ui::omarchy::Palette& p = r.p();
++
++  mixer[ui::kColorFrameActive] = {r.bg()};
++  mixer[ui::kColorFrameInactive] = {r.bg()};
++  mixer[ui::kColorPrimaryBackground] = {r.bg()};
++  mixer[ui::kColorPrimaryForeground] = {r.fg()};
++  mixer[ui::kColorSecondaryForeground] = {r.secondary_text()};
++  mixer[ui::kColorDialogBackground] = {r.bg()};
++  mixer[ui::kColorDialogForeground] = {r.fg()};
++  mixer[ui::kColorSeparator] = {p.muted};
++  mixer[ui::kColorLinkForeground] = {p.blue};
++  mixer[ui::kColorLinkForegroundDefault] = {p.blue};
++  mixer[ui::kColorLinkForegroundPressed] = {p.blue};
++  mixer[ui::kColorLinkForegroundPressedDefault] = {p.blue};
++  mixer[ui::kColorThrobber] = {r.accent()};
++  mixer[ui::kColorProgressBar] = {r.accent()};
++  mixer[ui::kColorItemSelectionBackground] = {r.selected_fill()};
++  mixer[ui::kColorLabelSelectionBackground] = {p.selection};
++  mixer[ui::kColorLabelSelectionForeground] = {r.fg()};
++
++  // Popups (bubbles) carry the active-window border like Omarchy's flyouts;
++  // the border itself is painted by views::BubbleBorder.
++  mixer[ui::kColorBubbleBackground] = {r.bg()};
++  mixer[ui::kColorBubbleBorder] = {p.popup_border};
++  mixer[ui::kColorBubbleFooterBackground] = {r.bg()};
++  mixer[ui::kColorBubbleFooterBorder] = {p.muted};
++  mixer[ui::kColorBubbleBorderShadowLarge] = {SK_ColorTRANSPARENT};
++  mixer[ui::kColorBubbleBorderShadowSmall] = {SK_ColorTRANSPARENT};
++  mixer[ui::kColorShadowBase] = {SK_ColorTRANSPARENT};
++  for (ui::ColorId id : {ui::kColorShadowValueAmbientShadowElevationThree,
++                         ui::kColorShadowValueKeyShadowElevationThree,
++                         ui::kColorShadowValueAmbientShadowElevationFour,
++                         ui::kColorShadowValueKeyShadowElevationFour,
++                         ui::kColorShadowValueAmbientShadowElevationTwelve,
++                         ui::kColorShadowValueKeyShadowElevationTwelve,
++                         ui::kColorShadowValueAmbientShadowElevationSixteen,
++                         ui::kColorShadowValueKeyShadowElevationSixteen,
++                         ui::kColorShadowValueAmbientShadowElevationTwentyFour,
++                         ui::kColorShadowValueKeyShadowElevationTwentyFour}) {
++    mixer[id] = {SK_ColorTRANSPARENT};
++  }
++
++  // Menus follow shell.toml's [menu]: foreground border, a faint selected row
++  // with accent text.
++  mixer[ui::kColorMenuBackground] = {r.bg()};
++  mixer[ui::kColorMenuBorder] = {p.menu_border};
++  mixer[ui::kColorMenuSeparator] = {p.muted};
++  mixer[ui::kColorMenuItemForeground] = {r.fg()};
++  mixer[ui::kColorMenuItemForegroundSecondary] = {r.secondary_text()};
++  mixer[ui::kColorMenuItemForegroundDisabled] = {r.Over(0.38f)};
++  mixer[ui::kColorMenuItemBackgroundSelected] = {
++      r.Over(p.menu_selected_alpha)};
++  mixer[ui::kColorMenuItemForegroundSelected] = {p.menu_selected_text};
++  mixer[ui::kColorMenuItemBackgroundHighlighted] = {
++      r.Over(p.menu_selected_alpha)};
++  mixer[ui::kColorMenuItemForegroundHighlighted] = {p.menu_selected_text};
++  mixer[ui::kColorMenuSelectionBackground] = {r.Over(p.menu_selected_alpha)};
++  mixer[ui::kColorMenuIcon] = {r.fg()};
++  mixer[ui::kColorMenuIconDisabled] = {r.Over(0.38f)};
++  mixer[ui::kColorMenuDropmarker] = {r.secondary_text()};
++
++  mixer[ui::kColorTooltipBackground] = {r.bg()};
++  mixer[ui::kColorTooltipForeground] = {r.fg()};
++
++  // Inputs are Omarchy controls: faint fill, foreground border, accent focus.
++  mixer[ui::kColorTextfieldBackground] = {r.normal_fill()};
++  mixer[ui::kColorTextfieldForeground] = {r.fg()};
++  mixer[ui::kColorTextfieldForegroundPlaceholder] = {r.subtle_text()};
++  mixer[ui::kColorTextfieldOutline] = {r.control_border()};
++  mixer[ui::kColorTextfieldHover] = {r.Overlay(p.hover_fill_alpha)};
++  mixer[ui::kColorTextfieldSelectionBackground] = {p.selection};
++  mixer[ui::kColorTextfieldSelectionForeground] = {r.fg()};
++  mixer[ui::kColorFocusableBorderFocused] = {r.accent()};
++  mixer[ui::kColorFocusableBorderUnfocused] = {r.control_border()};
++  mixer[ui::kColorComboboxBackground] = {r.normal_fill()};
++  mixer[ui::kColorComboboxContainerOutline] = {r.control_border()};
++  mixer[ui::kColorDropdownBackground] = {r.bg()};
++  mixer[ui::kColorDropdownBackgroundSelected] = {
++      r.Over(p.menu_selected_alpha)};
++  mixer[ui::kColorDropdownForeground] = {r.fg()};
++  mixer[ui::kColorDropdownForegroundSelected] = {p.menu_selected_text};
++
++  mixer[ui::kColorButtonBackground] = {r.normal_fill()};
++  mixer[ui::kColorButtonBorder] = {r.control_border()};
++  mixer[ui::kColorButtonForeground] = {r.fg()};
++  mixer[ui::kColorButtonBackgroundProminent] = {r.accent()};
++  mixer[ui::kColorButtonForegroundProminent] = {r.on_accent()};
++  mixer[ui::kColorButtonBackgroundTonal] = {r.selected_fill()};
++  mixer[ui::kColorButtonForegroundTonal] = {r.fg()};
++}
++
++void AddChromeColors(ui::ColorMixer& mixer, const Roles& r) {
++  const ui::omarchy::Palette& p = r.p();
++
++  // Window, toolbar and everything around the page share the background.
++  mixer[kColorToolbar] = {r.bg()};
++  mixer[kColorToolbarText] = {r.fg()};
++  mixer[kColorToolbarTextDefault] = {r.fg()};
++  mixer[kColorToolbarButtonIcon] = {r.fg()};
++  mixer[kColorToolbarButtonIconDefault] = {r.fg()};
++  mixer[kColorToolbarButtonIconHovered] = {r.fg()};
++  mixer[kColorToolbarButtonIconPressed] = {r.fg()};
++  mixer[kColorToolbarButtonIconInactive] = {r.subtle_text()};
++  mixer[kColorToolbarButtonText] = {r.fg()};
++  mixer[kColorToolbarInkDrop] = {r.fg()};
++  mixer[kColorToolbarInkDropHover] = {r.Overlay(p.hover_fill_alpha)};
++  mixer[kColorToolbarInkDropRipple] = {r.Overlay(p.pressed_fill_alpha)};
++  mixer[kColorToolbarButtonBackgroundHighlightedDefault] = {
++      r.Overlay(p.hover_fill_alpha)};
++  mixer[kColorToolbarSeparator] = {p.muted};
++  mixer[kColorToolbarSeparatorDefault] = {p.muted};
++  mixer[kColorToolbarContentAreaSeparator] = {p.muted};
++  mixer[kColorToolbarContentAreaSeparatorSolid] = {p.muted};
++  mixer[kColorToolbarTopSeparatorFrameActive] = {r.bg()};
++  mixer[kColorToolbarTopSeparatorFrameInactive] = {r.bg()};
++  mixer[kColorToolbarExtensionSeparatorEnabled] = {p.muted};
++  mixer[kColorToolbarFeaturePromoHighlight] = {r.accent()};
++  mixer[kColorBookmarkBarBackground] = {r.bg()};
++  mixer[kColorBookmarkBarForeground] = {r.fg()};
++  mixer[kColorBookmarkButtonIcon] = {r.fg()};
++  mixer[kColorBookmarkFavicon] = {r.fg()};
++  mixer[kColorBookmarkFolderIcon] = {r.fg()};
++  mixer[kColorBookmarkBarSeparator] = {p.muted};
++  mixer[kColorBookmarkBarSeparatorChromeRefresh] = {p.muted};
++  mixer[kColorWebContentsBackground] = {r.bg()};
++  mixer[kColorSidePanelBackground] = {r.bg()};
++  mixer[kColorSidePanelContentBackground] = {r.bg()};
++  mixer[kColorSidePanelContentAreaSeparator] = {p.muted};
++  mixer[kColorSidePanelDivider] = {p.muted};
++  mixer[kColorFindBarBackground] = {r.bg()};
++  mixer[kColorFindBarForeground] = {r.fg()};
++  mixer[kColorFindBarMatchCount] = {r.secondary_text()};
++  mixer[kColorStatusBubbleBackgroundFrameActive] = {r.bg()};
++  mixer[kColorStatusBubbleBackgroundFrameInactive] = {r.bg()};
++  mixer[kColorStatusBubbleForegroundFrameActive] = {r.fg()};
++  mixer[kColorStatusBubbleForegroundFrameInactive] = {r.secondary_text()};
++  mixer[kColorStatusBubbleShadow] = {SK_ColorTRANSPARENT};
++  mixer[kColorCapturedTabContentsBorder] = {r.accent()};
++  mixer[kColorDownloadToolbarButtonActive] = {r.accent()};
++  mixer[kColorDownloadToolbarButtonRingBackground] = {p.muted};
++  mixer[kColorAppMenuHighlightDefault] = {r.accent()};
++  mixer[kColorAppMenuHighlightPrimary] = {r.accent()};
++
++  // Tabs: the active tab is the shell's "selected" fill, the others are flat
++  // and dimmed until hovered.
++  const SkColor active_tab = r.selected_fill();
++  for (ui::ColorId id : {kColorTabBackgroundActiveFrameActive,
++                         kColorTabBackgroundActiveFrameInactive,
++                         kColorTabBackgroundSelectedFrameActive,
++                         kColorTabBackgroundSelectedFrameInactive,
++                         kColorTabBackgroundSelectedHoverFrameActive,
++                         kColorTabBackgroundSelectedHoverFrameInactive}) {
++    mixer[id] = {active_tab};
++  }
++  mixer[kColorTabBackgroundInactiveFrameActive] = {SK_ColorTRANSPARENT};
++  mixer[kColorTabBackgroundInactiveFrameInactive] = {SK_ColorTRANSPARENT};
++  mixer[kColorTabBackgroundInactiveHoverFrameActive] = {r.hover_fill()};
++  mixer[kColorTabBackgroundInactiveHoverFrameInactive] = {r.hover_fill()};
++  mixer[kColorTabForegroundActiveFrameActive] = {r.fg()};
++  mixer[kColorTabForegroundActiveFrameInactive] = {r.fg()};
++  mixer[kColorTabForegroundInactiveFrameActive] = {r.secondary_text()};
++  mixer[kColorTabForegroundInactiveFrameInactive] = {r.secondary_text()};
++  mixer[kColorTabForegroundInactiveHoverFrameActive] = {r.fg()};
++  mixer[kColorTabForegroundInactiveHoverFrameInactive] = {r.fg()};
++  mixer[kColorTabDividerFrameActive] = {r.Over(0.12f)};
++  mixer[kColorTabDividerFrameInactive] = {r.Over(0.12f)};
++  mixer[kColorTabStrokeFrameActive] = {SK_ColorTRANSPARENT};
++  mixer[kColorTabStrokeFrameInactive] = {SK_ColorTRANSPARENT};
++  mixer[kColorTabThrobber] = {r.accent()};
++  mixer[kColorTabStripScrollButtonBackground] = {r.bg()};
++  mixer[kColorTabCloseButtonFocusRingActive] = {r.accent()};
++  mixer[kColorTabCloseButtonFocusRingInactive] = {r.accent()};
++  mixer[kColorNewTabButtonCRBackgroundFrameActive] = {r.bg()};
++  mixer[kColorNewTabButtonCRBackgroundFrameInactive] = {r.bg()};
++  mixer[kColorNewTabButtonCRForegroundFrameActive] = {r.secondary_text()};
++  mixer[kColorNewTabButtonCRForegroundFrameInactive] = {r.secondary_text()};
++
++  // The address bar is a control: faint fill and a foreground border (drawn
++  // by LocationBarView), accent while focused.
++  mixer[kColorLocationBarBackground] = {r.normal_fill()};
++  mixer[kColorLocationBarBackgroundHovered] = {r.hover_fill()};
++  mixer[kColorLocationBarBorder] = {r.control_border()};
++  mixer[kColorLocationBarBorderOpaque] = {r.control_border()};
++  mixer[kColorLocationBarBorderOnMismatch] = {r.control_border()};
++  mixer[kColorOmniboxText] = {r.fg()};
++  mixer[kColorOmniboxTextDimmed] = {r.subtle_text()};
++  mixer[kColorOmniboxSelectionBackground] = {p.selection};
++  mixer[kColorOmniboxSelectionForeground] = {r.fg()};
++
++  // The suggestions popup is the Omarchy launcher: flat rows, the selected
++  // one a faint fill with accent text.
++  const SkColor selected_row = r.Over(p.menu_selected_alpha);
++  mixer[kColorOmniboxResultsBackground] = {r.bg()};
++  mixer[kColorOmniboxResultsBackgroundHovered] = {r.hover_fill()};
++  mixer[kColorOmniboxResultsBackgroundSelected] = {selected_row};
++  mixer[kColorOmniboxResultsFocusIndicator] = {r.accent()};
++  mixer[kColorOmniboxResultsIcon] = {r.secondary_text()};
++  mixer[kColorOmniboxResultsIconHovered] = {r.fg()};
++  mixer[kColorOmniboxResultsIconSelected] = {p.menu_selected_text};
++  mixer[kColorOmniboxResultsTextSelected] = {p.menu_selected_text};
++  mixer[kColorOmniboxResultsTextDimmed] = {r.subtle_text()};
++  mixer[kColorOmniboxResultsTextDimmedSelected] = {r.secondary_text()};
++  mixer[kColorOmniboxResultsTextSecondary] = {r.secondary_text()};
++  mixer[kColorOmniboxResultsTextSecondarySelected] = {r.secondary_text()};
++  mixer[kColorOmniboxResultsUrl] = {p.blue};
++  mixer[kColorOmniboxResultsUrlSelected] = {p.blue};
++  mixer[kColorOmniboxResultsTextPositive] = {p.green};
++  mixer[kColorOmniboxResultsTextPositiveSelected] = {p.green};
++  mixer[kColorOmniboxResultsTextNegative] = {p.red};
++  mixer[kColorOmniboxResultsTextNegativeSelected] = {p.red};
++  mixer[kColorOmniboxResultsButtonBorder] = {r.control_border()};
++  mixer[kColorOmniboxBubbleOutline] = {p.menu_border};
++
++  // New tab page.
++  mixer[kColorNewTabPageBackground] = {r.bg()};
++  mixer[kColorNewTabPageText] = {r.fg()};
++  mixer[kColorNewTabPageTextLight] = {r.secondary_text()};
++  mixer[kColorNewTabPagePrimaryForeground] = {r.fg()};
++  mixer[kColorNewTabPageSecondaryForeground] = {r.secondary_text()};
++  mixer[kColorNewTabPageLink] = {p.blue};
++  mixer[kColorNewTabPageFocusRing] = {r.accent()};
++  mixer[kColorNewTabPageSearchBoxBackground] = {r.normal_fill()};
++  mixer[kColorNewTabPageSearchBoxBackgroundHovered] = {r.hover_fill()};
++}
++
++}  // namespace
++
++void AddOmarchyColorMixer(ui::ColorProvider* provider,
++                          const ui::ColorProviderKey& key) {
++  const ui::omarchy::Palette* palette = ui::omarchy::GetPalette();
++  // Leave extension and GTK themes, high contrast and the other color mode
++  // (light web content under a dark theme, for one) to Chromium. Autogenerated
++  // themes are painted over: Omarchy's own BrowserThemeColor policy makes one.
++  using ThemeType = ui::ColorProviderKey::ThemeInitializerSupplier::ThemeType;
++  const bool user_picked_theme =
++      key.custom_theme &&
++      key.custom_theme->get_theme_type() != ThemeType::kAutogenerated;
++  if (!palette || user_picked_theme ||
++      key.contrast_mode == ui::ColorProviderKey::ContrastMode::kHigh ||
++      key.forced_colors != ui::ColorProviderKey::ForcedColors::kNone ||
++      palette->dark !=
++          (key.color_mode == ui::ColorProviderKey::ColorMode::kDark)) {
++    return;
++  }
++
++  const Roles roles(*palette);
++  ui::ColorMixer& mixer = provider->AddMixer();
++  AddSysColors(mixer, roles);
++  AddUiColors(mixer, roles);
++  AddChromeColors(mixer, roles);
++}
